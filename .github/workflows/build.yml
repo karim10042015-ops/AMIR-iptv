@@ -1,0 +1,382 @@
+name: APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: files
+        run: |
+          mkdir -p MyIPTV/app/src/main/java/com/example/iptv MyIPTV/gradle/wrapper
+          cat > MyIPTV/build.gradle.kts <<'END_OF_FILE'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          END_OF_FILE
+          cat > MyIPTV/settings.gradle.kts <<'END_OF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "MyIPTV"
+          include(":app")
+          END_OF_FILE
+          cat > MyIPTV/gradle.properties <<'END_OF_FILE'
+          android.useAndroidX=true
+          END_OF_FILE
+          cat > MyIPTV/gradle/wrapper/gradle-wrapper.properties <<'END_OF_FILE'
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.9-bin.zip
+          END_OF_FILE
+          cat > MyIPTV/app/build.gradle.kts <<'END_OF_FILE'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.iptv"
+              compileSdk = 35
+              defaultConfig { applicationId = "com.example.iptv"; minSdk = 23; targetSdk = 35; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.media3:media3-exoplayer:1.4.1")
+              implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
+              implementation("androidx.media3:media3-ui:1.4.1")
+          }
+          END_OF_FILE
+          cat > MyIPTV/app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-feature android:name="android.software.leanback" android:required="false"/>
+            <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+            <application android:label="AMIR IPTV" android:icon="@android:drawable/ic_media_play"
+                android:banner="@android:drawable/ic_media_play" android:usesCleartextTraffic="true"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                  <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".PlayerActivity" android:configChanges="orientation|screenSize|keyboardHidden"/>
+            </application>
+          </manifest>
+          END_OF_FILE
+          cat > MyIPTV/app/src/main/java/com/example/iptv/MainActivity.kt <<'END_OF_FILE'
+          package com.example.iptv
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.StateListDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.*
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          data class Item(val id: String, val name: String, val kind: String = "", val ext: String = "ts") {
+              override fun toString() = name
+              fun save() = "$kind|$id|$ext|$name"
+          }
+
+          object Session {
+              var server = ""; var user = ""; var pass = ""
+              var channels = listOf<Item>()
+              fun api(extra: String) = "$server/player_api.php?username=${Uri.encode(user)}&password=${Uri.encode(pass)}$extra"
+              fun stream(i: Item) = "$server/${i.kind}/${Uri.encode(user)}/${Uri.encode(pass)}/${i.id}.${i.ext}"
+          }
+
+          class MainActivity : Activity() {
+              private val gold = Color.parseColor("#E8B64C")
+              private val adult = Regex("(?i)adult|xxx|18\\+|erotic|porn|للكبار")
+              private val sport = Regex("(?i)sport|bein|رياض")
+              private var back: (() -> Unit)? = null
+              private var request = 0
+              private var expiry = ""
+              private val prefs by lazy { getSharedPreferences("login", MODE_PRIVATE) }
+              private val hide get() = prefs.getBoolean("hide", true)
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  Session.server = prefs.getString("server", "")!!
+                  Session.user = prefs.getString("user", "")!!
+                  Session.pass = prefs.getString("pass", "")!!
+                  if (Session.server.isEmpty()) showLogin() else login()
+              }
+
+              private fun shape(fill: String, stroke: Int) = GradientDrawable().apply {
+                  setColor(Color.parseColor(fill)); cornerRadius = 20f; setStroke(4, stroke)
+              }
+
+              private fun tile(label: String, click: () -> Unit) = Button(this).apply {
+                  text = label; textSize = 20f; isAllCaps = false; setTextColor(Color.WHITE)
+                  background = StateListDrawable().apply {
+                      addState(intArrayOf(android.R.attr.state_focused), shape("#8A6A24", Color.WHITE))
+                      addState(intArrayOf(), shape("#1B2233", gold))
+                  }
+                  setOnClickListener { click() }
+              }
+
+              private fun column() = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL; setPadding(48, 32, 48, 32)
+                  setBackgroundColor(Color.parseColor("#0E1320"))
+              }
+
+              private fun title(t: String) = TextView(this).apply {
+                  text = t; textSize = 22f; setTextColor(gold); gravity = Gravity.CENTER; setPadding(0, 0, 0, 24)
+              }
+
+              private fun row(vararg views: View) = LinearLayout(this).apply {
+                  views.forEach { addView(it, LinearLayout.LayoutParams(0, -1, 1f).apply { setMargins(12, 12, 12, 12) }) }
+              }
+
+              private fun showHome() {
+                  request++; back = null
+                  val box = column()
+                  box.addView(title("AMIR IPTV   $expiry"))
+                  val live = tile("📺\nالبث المباشر") { categories("live", null) }
+                  box.addView(row(live, tile("🎬\nالأفلام") { categories("movie", null) },
+                      tile("🎞\nالمسلسلات") { categories("series", null) }), LinearLayout.LayoutParams(-1, 0, 3f))
+                  box.addView(row(tile("⚽\nالرياضة") { categories("live", sport) },
+                      tile("👤\nالحساب") { showLogin() },
+                      tile("🔒\nإخفاء محتوى الكبار: " + if (hide) "نعم" else "لا") {
+                          prefs.edit().putBoolean("hide", !hide).apply(); showHome()
+                      }), LinearLayout.LayoutParams(-1, 0, 2f))
+                  setContentView(box)
+                  live.requestFocus()
+              }
+
+              private fun showLogin() {
+                  request++
+                  back = if (expiry.isEmpty()) null else ::showHome
+                  val box = column()
+                  box.addView(title("تسجيل الدخول (Xtream Codes)"))
+                  fun field(h: String, value: String, type: Int) = EditText(this).apply {
+                      hint = h; setText(value); inputType = InputType.TYPE_CLASS_TEXT or type
+                      setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); box.addView(this)
+                  }
+                  val s = field("http://host:port", Session.server, InputType.TYPE_TEXT_VARIATION_URI)
+                  val u = field("Username", Session.user, InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+                  val p = field("Password", Session.pass, InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                  box.addView(tile("دخول") {
+                      var url = s.text.toString().trim().trimEnd('/')
+                      if (!url.startsWith("http")) url = "http://$url"
+                      Session.server = url; Session.user = u.text.toString().trim(); Session.pass = p.text.toString().trim()
+                      login()
+                  })
+                  setContentView(ScrollView(this).apply { addView(box) })
+              }
+
+              private fun load(url: String, ok: (String) -> Unit) {
+                  val id = ++request
+                  setContentView(ProgressBar(this))
+                  Thread {
+                      val body = try {
+                          val c = URL(url).openConnection() as HttpURLConnection
+                          c.connectTimeout = 15000; c.readTimeout = 60000
+                          c.inputStream.bufferedReader().use { it.readText() }
+                      } catch (e: Exception) { null }
+                      runOnUiThread {
+                          if (id == request) try { ok(body!!) } catch (e: Exception) { fail() }
+                      }
+                  }.start()
+              }
+
+              private fun fail() {
+                  Toast.makeText(this, "تعذر الاتصال أو تحميل البيانات", Toast.LENGTH_LONG).show()
+                  if (expiry.isEmpty()) showLogin() else showHome()
+              }
+
+              private fun login() {
+                  expiry = ""; back = null
+                  load(Session.api("")) { body ->
+                      val info = JSONObject(body).getJSONObject("user_info")
+                      check(info.optInt("auth") == 1)
+                      prefs.edit().putString("server", Session.server).putString("user", Session.user).putString("pass", Session.pass).apply()
+                      val end = info.optString("exp_date").toLongOrNull()
+                      expiry = if (end == null) " " else "• متبقي ${maxOf(0L, (end - System.currentTimeMillis() / 1000) / 86400)} يوم"
+                      showHome()
+                  }
+              }
+
+              private fun parse(a: JSONArray, kind: String) = List(a.length()) {
+                  val o = a.getJSONObject(it)
+                  Item(o.getString(if (kind == "series") "series_id" else "stream_id"), o.getString("name"), kind,
+                      if (kind == "movie") o.optString("container_extension", "mp4") else "ts")
+              }
+
+              private fun favorites(kind: String) = prefs.getStringSet("fav", setOf())!!
+                  .map { it.split("|", limit = 4) }.filter { it[0] == kind }.map { Item(it[1], it[3], it[0], it[2]) }
+
+              private fun toggleFavorite(i: Item) {
+                  val set = HashSet(prefs.getStringSet("fav", setOf())!!)
+                  val added = set.add(i.save())
+                  if (!added) set.remove(i.save())
+                  prefs.edit().putStringSet("fav", set).apply()
+                  Toast.makeText(this, if (added) "أضيف إلى المفضلة ★" else "حذف من المفضلة", Toast.LENGTH_SHORT).show()
+              }
+
+              private fun showList(header: String, items: List<Item>, selected: Int, click: (Int) -> Unit) {
+                  val box = column()
+                  box.addView(title(header))
+                  val list = ListView(this)
+                  list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
+                  list.setOnItemClickListener { _, _, i, _ -> click(i) }
+                  list.setOnItemLongClickListener { _, _, i, _ ->
+                      if (items[i].kind.isNotEmpty() && items[i].kind != "episode") toggleFavorite(items[i])
+                      true
+                  }
+                  box.addView(list)
+                  setContentView(box)
+                  list.setSelection(selected); list.requestFocus()
+              }
+
+              private fun categories(kind: String, filter: Regex?) {
+                  back = ::showHome
+                  val word = if (kind == "movie") "vod" else kind
+                  load(Session.api("&action=get_${word}_categories")) { body ->
+                      val a = JSONArray(body)
+                      var list = List(a.length()) { a.getJSONObject(it).let { o -> Item(o.getString("category_id"), o.getString("category_name")) } }
+                      if (hide) list = list.filter { !adult.containsMatchIn(it.name) }
+                      if (filter != null) list = list.filter { filter.containsMatchIn(it.name) }
+                      showCategories(kind, listOf(Item("fav", "★ المفضلة")) + list, 0)
+                  }
+              }
+
+              private fun showCategories(kind: String, list: List<Item>, selected: Int) {
+                  request++; back = ::showHome
+                  showList("الفئات", list, selected) { c ->
+                      val up = { showCategories(kind, list, c) }
+                      if (list[c].id == "fav") showItems(list[c].name, favorites(kind), 0, up)
+                      else {
+                          back = up
+                          val action = if (kind == "live") "get_live_streams" else if (kind == "movie") "get_vod_streams" else "get_series"
+                          load(Session.api("&action=$action&category_id=${Uri.encode(list[c].id)}")) {
+                              showItems(list[c].name, parse(JSONArray(it), kind), 0, up)
+                          }
+                      }
+                  }
+              }
+
+              private fun showItems(header: String, items: List<Item>, selected: Int, up: () -> Unit) {
+                  request++; back = up
+                  showList("$header  (ضغطة مطولة = مفضلة)", items, selected) { n ->
+                      if (items[n].kind == "series") episodes(items[n]) { showItems(header, items, n, up) }
+                      else play(items, n)
+                  }
+              }
+
+              private fun episodes(series: Item, up: () -> Unit) {
+                  back = up
+                  load(Session.api("&action=get_series_info&series_id=${series.id}")) { body ->
+                      val seasons = JSONObject(body).getJSONObject("episodes")
+                      val all = seasons.keys().asSequence().sortedBy { it.toIntOrNull() ?: 0 }.flatMap { s ->
+                          val a = seasons.getJSONArray(s)
+                          (0 until a.length()).map { a.getJSONObject(it) }.map { e ->
+                              Item(e.getString("id"), "S$s  ${e.getString("title")}", "episode", e.optString("container_extension", "mp4"))
+                          }
+                      }.toList()
+                      showList(series.name, all, 0) { n -> play(all.map { it.copy(kind = "series") }, n) }
+                  }
+              }
+
+              private fun play(items: List<Item>, n: Int) {
+                  Session.channels = items
+                  startActivity(Intent(this, PlayerActivity::class.java).putExtra("pos", n))
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  back?.invoke() ?: super.onBackPressed()
+              }
+          }
+          END_OF_FILE
+          cat > MyIPTV/app/src/main/java/com/example/iptv/PlayerActivity.kt <<'END_OF_FILE'
+          package com.example.iptv
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.view.KeyEvent
+          import android.view.WindowManager
+          import android.widget.Toast
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.ui.PlayerView
+
+          class PlayerActivity : Activity() {
+              private var player: ExoPlayer? = null
+              private lateinit var view: PlayerView
+              private var pos = 0
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  view = PlayerView(this).apply { useController = Session.channels.firstOrNull()?.kind != "live" }
+                  setContentView(view)
+                  pos = intent.getIntExtra("pos", 0)
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  if (Session.channels.isEmpty()) { finish(); return }
+                  player = ExoPlayer.Builder(this).build().also {
+                      view.player = it
+                      it.addListener(object : Player.Listener {
+                          override fun onPlayerError(error: PlaybackException) {
+                              Toast.makeText(this@PlayerActivity, error.errorCodeName, Toast.LENGTH_LONG).show()
+                          }
+                      })
+                  }
+                  play(0)
+              }
+
+              private fun play(step: Int) {
+                  val list = Session.channels
+                  pos = (pos + step + list.size) % list.size
+                  player?.apply {
+                      setMediaItem(MediaItem.fromUri(Session.stream(list[pos])))
+                      prepare(); play()
+                  }
+                  Toast.makeText(this, list[pos].name, Toast.LENGTH_SHORT).show()
+              }
+
+              override fun onKeyDown(code: Int, event: KeyEvent): Boolean {
+                  if (view.useController && code != KeyEvent.KEYCODE_CHANNEL_UP && code != KeyEvent.KEYCODE_CHANNEL_DOWN)
+                      return view.dispatchKeyEvent(event) || super.onKeyDown(code, event)
+                  when (code) {
+                      KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> play(1)
+                      KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> play(-1)
+                      KeyEvent.KEYCODE_DPAD_CENTER -> play(0)
+                      else -> return super.onKeyDown(code, event)
+                  }
+                  return true
+              }
+
+              override fun onStop() {
+                  player?.release(); player = null
+                  super.onStop()
+              }
+          }
+          END_OF_FILE
+      - run: gradle -p MyIPTV assembleDebug
+      - run: cp MyIPTV/app/build/outputs/apk/debug/app-debug.apk AMIR-IPTV.apk
+      - run: gh release create "v${{ github.run_number }}" AMIR-IPTV.apk --repo "${{ github.repository }}" --title "AMIR IPTV ${{ github.run_number }}" --notes "APK"
+        env:
+          GH_TOKEN: ${{ github.token }}
