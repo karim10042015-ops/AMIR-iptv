@@ -1,0 +1,27 @@
+name: UI
+on:
+  push:
+    paths: ['.github/workflows/ui.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: python3 ui/patch.py
+      - run: gradle -p MyIPTV assembleDebug
+      - run: |
+          cp MyIPTV/app/build/outputs/apk/debug/app-debug.apk AMIR-NEW.apk
+          gh release delete new -y --cleanup-tag || true
+          gh release create new AMIR-NEW.apk --latest=false --title "AMIR new" --notes "APK"
+        env:
+          GH_TOKEN: ${{ github.token }}
